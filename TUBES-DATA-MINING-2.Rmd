@@ -1,0 +1,1474 @@
+---
+title: "DASHBOARD"
+author: "KELOMPOK 8"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r}
+# ==============================================================================
+# 1. PACKAGE
+# ==============================================================================
+pkgs <- c(
+  "shiny", "bs4Dash", "tidyverse", "stringr", "tidyr",
+  "car", "caret", "e1071", "class", "plotly", "DT", "scales"
+)
+missing_pkgs <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+}
+
+library(shiny)
+library(bs4Dash)
+library(tidyverse)
+library(stringr)
+library(tidyr)
+library(car)
+library(caret)
+library(e1071)
+library(class)
+library(plotly)
+library(DT)
+library(scales)
+
+# ==============================================================================
+# 2. INPUT DATA, PREPROCESSING STEP-BY-STEP, STAT DES & VIF
+# ==============================================================================
+path_csv <- if (.Platform$OS.type == "windows") {
+  choose.files(default = "", caption = "Pilih file CSV data TBC", multi = FALSE)
+} else {
+  file.choose()
+}
+
+if (length(path_csv) == 0 || !nzchar(path_csv)) {
+  stop("Pemilihan file dibatalkan. Silakan jalankan ulang dan pilih file CSV.")
+}
+
+df_tbc <- read.csv(
+  path_csv,
+  header = TRUE,
+  sep = ",",
+  dec = ".",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  na.strings = c("", "NA", "-")
+)
+
+raw_data <- df_tbc
+colnames(raw_data) <- c(
+  "Provinsi", "Kab_Kota", "Y", "X1", "X2", "X3", "X4", "X5", "X6", "X7", "X8", "X9", "X10"
+)
+
+jumlah_duplikat <- sum(duplicated(raw_data))
+na_awal_per_var <- data.frame(
+  Variabel = colnames(raw_data),
+  NA_Awal = as.integer(colSums(is.na(raw_data))),
+  stringsAsFactors = FALSE
+)
+
+# Step 1: Hapus duplikat & forward fill Provinsi
+step1_dedup_fill <- raw_data %>%
+  distinct() %>%
+  fill(Provinsi, .direction = "down")
+
+# Step 2: Konversi koma ke titik (numerik) & imputasi median bila ada NA
+step2_clean_impute <- step1_dedup_fill %>%
+  mutate(across(
+    c(Y, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10),
+    ~ as.numeric(str_replace_all(as.character(.), ",", "."))
+  )) %>%
+  mutate(across(
+    c(Y, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10),
+    ~ ifelse(is.na(.), median(., na.rm = TRUE), .)
+  ))
+
+jumlah_na <- sum(is.na(step2_clean_impute))
+na_akhir_per_var <- data.frame(
+  Variabel = colnames(step2_clean_impute),
+  NA_Sesudah = as.integer(colSums(is.na(step2_clean_impute))),
+  stringsAsFactors = FALSE
+)
+
+# Step 3: Deteksi Outlier (IQR) & Winsorizing pada X1-X10
+num_cols_all <- c("Y", paste0("X", 1:10))
+outlier_summary <- lapply(num_cols_all, function(col) {
+  v <- step2_clean_impute[[col]]
+  q1 <- quantile(v, 0.25, na.rm = TRUE)
+  q3 <- quantile(v, 0.75, na.rm = TRUE)
+  iqr_val <- q3 - q1
+  lb <- q1 - 1.5 * iqr_val
+  ub <- q3 + 1.5 * iqr_val
+  idx_out <- which(v < lb | v > ub)
+  data.frame(
+    Variabel = col,
+    Q1 = round(as.numeric(q1), 2),
+    Q3 = round(as.numeric(q3), 2),
+    IQR = round(as.numeric(iqr_val), 2),
+    Batas_Bawah = round(as.numeric(lb), 2),
+    Batas_Atas = round(as.numeric(ub), 2),
+    Jumlah_Outlier = length(idx_out),
+    Wilayah_Ekstrem = if (length(idx_out) > 0) paste(head(step2_clean_impute$Kab_Kota[idx_out], 4), collapse = ", ") else "-",
+    stringsAsFactors = FALSE
+  )
+}) %>% bind_rows()
+
+step3_winsor <- step2_clean_impute
+for (col in paste0("X", 1:10)) {
+  v <- step3_winsor[[col]]
+  q1 <- quantile(v, 0.25, na.rm = TRUE)
+  q3 <- quantile(v, 0.75, na.rm = TRUE)
+  iqr_val <- q3 - q1
+  lb <- q1 - 1.5 * iqr_val
+  ub <- q3 + 1.5 * iqr_val
+  step3_winsor[[col]] <- pmin(pmax(v, lb), ub)
+}
+
+# Step 4: Klasifikasi Y (Berhasil >= 90% vs Kurang berhasil < 90%) & Encoding
+step4_encoded <- step3_winsor %>%
+  mutate(
+    Kategori_Y = ifelse(Y >= 90, "Berhasil", "Kurang berhasil"),
+    Kategori_Y = factor(Kategori_Y, levels = c("Berhasil", "Kurang berhasil")),
+    Y_Encoded = ifelse(Y >= 90, 1L, 0L)
+  )
+
+data_clean <- step4_encoded
+lvls_y <- levels(data_clean$Kategori_Y)
+
+label_variabel <- c(
+  Y = "Y: Keberhasilan Pengobatan TBC (%)",
+  X1 = "X1: Angka Penemuan TBC (%)",
+  X2 = "X2: Jumlah Tenaga Kesehatan",
+  X3 = "X3: Jumlah Rumah Sakit",
+  X4 = "X4: Jumlah Puskesmas",
+  X5 = "X5: Kepemilikan BPJS (%)",
+  X6 = "X6: Penduduk Miskin (%)",
+  X7 = "X7: Kepadatan Penduduk (/km²)",
+  X8 = "X8: Sanitasi Layak (%)",
+  X9 = "X9: Akses Air Minum Layak (%)",
+  X10 = "X10: Hunian Layak (%)"
+)
+
+label_prediktor <- label_variabel[paste0("X", 1:10)]
+
+# Uji Multikolinearitas (VIF)
+vif_model <- lm(Y ~ X1 + X2 + X3 + X4 + X5 + X6 + X7 + X8 + X9 + X10, data = data_clean)
+vif_values <- vif(vif_model)
+
+df_vif <- data.frame(
+  Kode = names(vif_values),
+  Variabel = unname(label_prediktor[names(vif_values)]),
+  VIF = round(as.numeric(vif_values), 3),
+  Tolerance = round(1 / as.numeric(vif_values), 3),
+  Status = ifelse(vif_values < 10, "Aman (VIF < 10)", "Multikolinearitas Tinggi"),
+  stringsAsFactors = FALSE
+)
+
+# Korelasi X1-X10 dengan Y
+cor_values <- sapply(data_clean[, paste0("X", 1:10)], function(x) cor(x, data_clean$Y))
+cor_pvals  <- sapply(data_clean[, paste0("X", 1:10)], function(x) cor.test(x, data_clean$Y)$p.value)
+
+df_cor <- data.frame(
+  Kode = names(cor_values),
+  Variabel = unname(label_prediktor[names(cor_values)]),
+  Korelasi_r = round(as.numeric(cor_values), 4),
+  Abs_r = abs(as.numeric(cor_values)),
+  P_Value = round(as.numeric(cor_pvals), 4),
+  stringsAsFactors = FALSE
+) %>% arrange(desc(Abs_r))
+
+# Step 5: Standarisasi Z-Score untuk X1-X10
+preproc_params <- preProcess(data_clean[, paste0("X", 1:10)], method = c("center", "scale"))
+step5_scaled <- predict(preproc_params, data_clean)
+data_scaled <- step5_scaled
+
+# ==============================================================================
+# 3. SPLIT DATA, PENANGANAN UNBALANCED DATA & MULTI-KERNEL SVM
+# ==============================================================================
+set.seed(123)
+train_idx <- createDataPartition(data_scaled$Kategori_Y, p = 0.75, list = FALSE)
+train_unbalanced <- data_scaled[train_idx, ]
+test_df          <- data_scaled[-train_idx, ]
+test_df$Kategori_Y <- factor(test_df$Kategori_Y, levels = lvls_y)
+
+set.seed(123)
+train_balanced <- upSample(
+  x = train_unbalanced[, paste0("X", 1:10)],
+  y = train_unbalanced$Kategori_Y,
+  yname = "Kategori_Y"
+)
+train_balanced$Kategori_Y <- factor(train_balanced$Kategori_Y, levels = lvls_y)
+
+dist_kelas_df <- data.frame(
+  Kelas = lvls_y,
+  Data_Awal = as.integer(table(factor(data_scaled$Kategori_Y, levels = lvls_y))),
+  Train_Unbalanced = as.integer(table(factor(train_unbalanced$Kategori_Y, levels = lvls_y))),
+  Train_Balanced = as.integer(table(factor(train_balanced$Kategori_Y, levels = lvls_y))),
+  stringsAsFactors = FALSE
+)
+
+kernels_list <- c("linear", "polynomial", "radial", "sigmoid")
+
+fit_svm_set <- function(df_tr) {
+  lapply(kernels_list, function(k_name) {
+    set.seed(123)
+    svm(
+      Kategori_Y ~ X1 + X2 + X3 + X4 + X5 + X6 + X7 + X8 + X9 + X10,
+      data = df_tr,
+      kernel = k_name,
+      probability = TRUE
+    )
+  }) %>% setNames(kernels_list)
+}
+
+models_svm_unbal <- fit_svm_set(train_unbalanced)
+models_svm_bal   <- fit_svm_set(train_balanced)
+
+# Fungsi Evaluasi Lengkap & Anti-NA langsung dari Confusion Matrix
+eval_metrics_full <- function(pred_vec, actual_vec) {
+  p <- factor(pred_vec, levels = lvls_y)
+  a <- factor(actual_vec, levels = lvls_y)
+  cm <- confusionMatrix(p, a, mode = "everything")
+  tab <- as.matrix(cm$table) # baris = Prediksi, kolom = Aktual
+  
+  acc <- if (sum(tab) == 0) 0 else sum(diag(tab)) / sum(tab)
+  
+  per_class <- lapply(seq_along(lvls_y), function(i) {
+    tp <- tab[i, i]
+    fp <- sum(tab[i, ]) - tp
+    fn <- sum(tab[, i]) - tp
+    
+    prec <- if ((tp + fp) == 0) 0 else tp / (tp + fp)
+    rec  <- if ((tp + fn) == 0) 0 else tp / (tp + fn)
+    f1   <- if ((prec + rec) == 0) 0 else 2 * prec * rec / (prec + rec)
+    
+    data.frame(
+      Kelas = lvls_y[i],
+      Precision = prec,
+      Recall = rec,
+      F1 = f1,
+      stringsAsFactors = FALSE
+    )
+  }) %>% bind_rows()
+  
+  list(
+    cm = cm,
+    accuracy = acc,
+    precision_macro = mean(per_class$Precision),
+    recall_macro = mean(per_class$Recall),
+    f1_macro = mean(per_class$F1),
+    per_class = per_class
+  )
+}
+
+svm_comparison_df <- lapply(kernels_list, function(k_name) {
+  p_u <- predict(models_svm_unbal[[k_name]], test_df)
+  p_b <- predict(models_svm_bal[[k_name]], test_df)
+  m_u <- eval_metrics_full(p_u, test_df$Kategori_Y)
+  m_b <- eval_metrics_full(p_b, test_df$Kategori_Y)
+  data.frame(
+    Kernel = str_to_title(k_name),
+    Acc_Unbal = round(m_u$accuracy * 100, 2),
+    Acc_Bal = round(m_b$accuracy * 100, 2),
+    F1_Unbal = round(m_u$f1_macro, 3),
+    F1_Bal = round(m_b$f1_macro, 3),
+    stringsAsFactors = FALSE
+  )
+}) %>% bind_rows()
+
+# ==============================================================================
+# 4. CUSTOM CSS
+# ==============================================================================
+custom_css <- r"(
+  @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+
+  body, .content-wrapper, .main-footer {
+    background: radial-gradient(circle at top right, #0e2442 0%, #071120 55%, #040914 100%) !important;
+    color: #e2e8f0 !important;
+    font-family: 'Plus Jakarta Sans', sans-serif !important;
+  }
+  .main-header {
+    background: rgba(11, 25, 48, 0.82) !important;
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.2) !important;
+  }
+  .main-sidebar {
+    background: linear-gradient(180deg, #09172e 0%, #050c1a 100%) !important;
+    border-right: 1px solid rgba(56, 189, 248, 0.16) !important;
+  }
+  .nav-sidebar .nav-item .nav-link.active {
+    background: linear-gradient(90deg, #0284c7 0%, #2563eb 100%) !important;
+    color: #ffffff !important;
+    box-shadow: 0 4px 15px rgba(37, 99, 235, 0.45);
+  }
+  .news-ticker-bar {
+    background: rgba(15, 35, 68, 0.78);
+    border: 1px solid rgba(99, 102, 241, 0.32);
+    border-radius: 14px;
+    padding: 10px 16px;
+    margin-bottom: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .ticker-badge {
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    color: #ffffff;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .ticker-pill {
+    background: rgba(30, 58, 138, 0.45);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    padding: 5px 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: #cbd5e1;
+  }
+  .hero-banner {
+    background: linear-gradient(120deg, #0369a1 0%, #1d4ed8 50%, #0f172a 100%);
+    border-radius: 18px;
+    padding: 24px 26px;
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    min-height: 150px;
+  }
+  .hero-banner h2 {
+    font-weight: 800;
+    font-size: 25px;
+    color: #ffffff;
+    margin-bottom: 6px;
+  }
+  .hero-banner p {
+    color: #e0f2fe;
+    font-size: 14px;
+    margin-bottom: 8px;
+  }
+  .status-card-top {
+    background: linear-gradient(145deg, rgba(16, 42, 76, 0.88), rgba(9, 23, 46, 0.94));
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 18px;
+    padding: 20px;
+    min-height: 150px;
+  }
+  .kpi-card {
+    border-radius: 16px;
+    padding: 16px 18px;
+    color: #ffffff;
+    margin-bottom: 16px;
+  }
+  .kpi-blue {
+    background: linear-gradient(135deg, rgba(14, 116, 144, 0.65), rgba(29, 78, 216, 0.8));
+    border: 1px solid rgba(56, 189, 248, 0.45);
+  }
+  .kpi-teal {
+    background: linear-gradient(135deg, rgba(6, 95, 70, 0.68), rgba(13, 148, 136, 0.82));
+    border: 1px solid rgba(52, 211, 153, 0.45);
+  }
+  .kpi-purple {
+    background: linear-gradient(135deg, rgba(88, 28, 135, 0.68), rgba(126, 34, 206, 0.82));
+    border: 1px solid rgba(192, 132, 252, 0.45);
+  }
+  .kpi-amber {
+    background: linear-gradient(135deg, rgba(146, 64, 14, 0.68), rgba(217, 119, 6, 0.82));
+    border: 1px solid rgba(251, 191, 36, 0.45);
+  }
+  .kpi-title { font-size: 13px; color: #e2e8f0; font-weight: 600; }
+  .kpi-value { font-size: 28px; font-weight: 800; margin: 4px 0; }
+  .kpi-sub   { font-size: 12px; color: #bae6fd; }
+  .card {
+    background: rgba(11, 26, 51, 0.8) !important;
+    border: 1px solid rgba(56, 189, 248, 0.18) !important;
+    border-radius: 16px !important;
+  }
+  .edu-tile {
+    background: rgba(19, 43, 82, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    font-size: 16px;
+    line-height: 1.6;
+    color: #f1f5f9;
+  }
+  .edu-tile strong {
+    font-size: 17px;
+    color: #7dd3fc;
+  }
+  table.dataTable {
+    color: #e2e8f0 !important;
+    font-size: 12.5px;
+    width: 100% !important;
+  }
+  table.dataTable thead th {
+    background-color: #0f294a !important;
+    color: #38bdf8 !important;
+    padding: 8px 10px !important;
+  }
+  table.dataTable tbody td {
+    padding: 7px 10px !important;
+  }
+)"
+
+# ==============================================================================
+# 5. UI
+# ==============================================================================
+ui <- dashboardPage(
+  dark = TRUE,
+  help = NULL,
+  fullscreen = TRUE,
+  header = dashboardHeader(
+    title = dashboardBrand(
+      title = "KLASIFIKASI TBC KALIMANTAN",
+      color = "primary"
+    ),
+    rightUi = tags$li(
+      class = "dropdown",
+      style = "padding: 8px 15px; color: #7dd3fc; font-weight: 600; font-size: 13px;",
+      icon("shield-virus"), " Multi-Kernel SVM & KNN | Kesehatan TBC"
+    )
+  ),
+  sidebar = dashboardSidebar(
+    skin = "dark",
+    status = "primary",
+    sidebarMenu(
+      id = "tabs",
+      menuItem("1. Data Cleaning", tabName = "data_cleaning", icon = icon("broom")),
+      menuItem("2. Korelasi", tabName = "korelasi", icon = icon("project-diagram")),
+      menuItem("3. Klasifikasi", tabName = "klasifikasi", icon = icon("robot")),
+      menuItem("4. Simulasi", tabName = "simulasi", icon = icon("sliders-h")),
+      menuItem("5. Informasi", tabName = "informasi", icon = icon("info-circle"))
+    ),
+    div(
+      style = "padding: 18px; margin-top: 25px; text-align: center; border-top: 1px solid rgba(56,189,248,0.15);",
+      icon("heartbeat", class = "fa-2x", style = "color: #38bdf8;"),
+      p("Keberhasilan Pengobatan TBC", style = "font-weight: 700; color: #f8fafc; margin-top: 8px; margin-bottom: 2px; font-size: 13.5px;"),
+      p("Ambang Batas: ≥ 90% vs < 90%", style = "color: #94a3b8; font-size: 12px;")
+    )
+  ),
+  body = dashboardBody(
+    tags$head(tags$style(HTML(custom_css))),
+    
+    fluidRow(
+      column(
+        width = 8,
+        div(
+          class = "news-ticker-bar",
+          span(class = "ticker-badge", icon("lungs-virus"), " Info TBC"),
+          span(class = "ticker-pill", "Berhasil: ≥ 90% | Kurang berhasil: < 90%"),
+          span(class = "ticker-pill", paste0("Data Bersih: ", nrow(data_clean), " Wilayah (Duplikat: ", jumlah_duplikat, ")")),
+          span(class = "ticker-pill", textOutput("ticker_model_aktif", inline = TRUE))
+        )
+      ),
+      column(
+        width = 4,
+        selectInput(
+          inputId = "filter_prov",
+          label = NULL,
+          choices = c("Semua Provinsi (Kalimantan)", unique(data_clean$Provinsi)),
+          selected = "Semua Provinsi (Kalimantan)",
+          width = "100%"
+        )
+      )
+    ),
+    
+    tabItems(
+      # ========================================================================
+      # 1. DATA CLEANING + STAT DES + VIF TABEL + DOWNLOAD STEP-BY-STEP
+      # ========================================================================
+      tabItem(
+        tabName = "data_cleaning",
+        fluidRow(
+          column(
+            width = 8,
+            div(
+              class = "hero-banner",
+              h2("SISTEM KLASIFIKASI TBC KALIMANTAN"),
+              p("Tahap 1 — Data Cleaning Step-by-Step, Outlier (IQR) & Winsorizing, Klasifikasi Variabel Y (≥90% vs <90%), Statistik Deskriptif, Tabel VIF, & Standarisasi Z-Score"),
+              div(style = "font-size:13px; color:#7dd3fc; font-weight:600;", "Cek Duplikat • Forward Fill & Desimal • IQR & Winsorizing • Stat Des • Tabel VIF • Download Step-by-Step")
+            )
+          ),
+          column(
+            width = 4,
+            div(
+              class = "status-card-top",
+              div(
+                span(style = "color:#7dd3fc; font-size:12.5px;", icon("check-circle"), " Ringkasan Data Cleaning"),
+                h4("Data Terverifikasi", style = "font-weight:700; color:#ffffff; margin-top:6px;")
+              ),
+              div(
+                style = "font-size:13px; color:#cbd5e1; line-height:1.55;",
+                div(paste0("• Duplikat Terdeteksi: ", jumlah_duplikat, " baris")),
+                div(paste0("• Missing Value Setelah Fill: ", jumlah_na)),
+                div("• Variabel X1–X10: Distandarisasi (Z-Score)")
+              )
+            )
+          )
+        ),
+        br(),
+        fluidRow(
+          column(
+            width = 3,
+            div(
+              class = "kpi-card kpi-blue",
+              div(class = "kpi-title", "Total Wilayah Bersih"),
+              div(class = "kpi-value", textOutput("kpi_total", inline = TRUE)),
+              div(class = "kpi-sub", "Kabupaten/Kota"),
+              plotlyOutput("spark1", height = "48px")
+            )
+          ),
+          column(
+            width = 3,
+            div(
+              class = "kpi-card kpi-teal",
+              div(class = "kpi-title", "Rata-Rata Keberhasilan (Y)"),
+              div(class = "kpi-value", textOutput("kpi_mean_y", inline = TRUE)),
+              div(class = "kpi-sub", "Ambang Batas: 90%"),
+              plotlyOutput("spark2", height = "48px")
+            )
+          ),
+          column(
+            width = 3,
+            div(
+              class = "kpi-card kpi-purple",
+              div(class = "kpi-title", "Berhasil (≥ 90%)"),
+              div(class = "kpi-value", textOutput("kpi_berhasil", inline = TRUE)),
+              div(class = "kpi-sub", "Encoding: 1"),
+              plotlyOutput("spark3", height = "48px")
+            )
+          ),
+          column(
+            width = 3,
+            div(
+              class = "kpi-card kpi-amber",
+              div(class = "kpi-title", "Kurang berhasil (< 90%)"),
+              div(class = "kpi-value", textOutput("kpi_kurang", inline = TRUE)),
+              div(class = "kpi-sub", "Encoding: 0"),
+              plotlyOutput("spark4", height = "48px")
+            )
+          )
+        ),
+        
+        fluidRow(
+          column(
+            width = 6,
+            box(
+              title = "Proporsi Kategori Variabel Y (≥ 90% vs < 90%)",
+              width = 12,
+              status = "primary",
+              plotlyOutput("plot_donut_y", height = "370px")
+            )
+          ),
+          column(
+            width = 6,
+            box(
+              title = "Rata-Rata Keberhasilan (Y) per Provinsi",
+              width = 12,
+              status = "info",
+              plotlyOutput("plot_bar_prov", height = "370px")
+            )
+          )
+        ),
+        
+        fluidRow(
+          box(
+            title = "Diagnostik Multikolinearitas (Tabel VIF & Tolerance)",
+            width = 12,
+            status = "purple",
+            DTOutput("tabel_vif_diagnostik")
+          )
+        ),
+        
+        fluidRow(
+          box(
+            title = "Statistik Deskriptif Variabel Y & X1 – X10",
+            width = 12,
+            status = "info",
+            DTOutput("tabel_stat_des")
+          )
+        ),
+        
+        fluidRow(
+          box(title = "Tabel Missing Value (Sebelum vs Sesudah)", width = 6, status = "info", DTOutput("tabel_na_summary")),
+          box(title = "Tabel Deteksi Outlier Metode IQR", width = 6, status = "purple", DTOutput("tabel_outlier_iqr"))
+        ),
+        
+        fluidRow(
+          box(
+            title = "Pratinjau & Unduh Data Hasil Processing Step-by-Step (CSV)",
+            width = 12,
+            status = "primary",
+            fluidRow(
+              column(
+                width = 6,
+                selectInput(
+                  inputId = "pilih_step_data",
+                  label = "Pilih Tahap Processing:",
+                  choices = c(
+                    "Step 1: Hapus Duplikat & Forward Fill Provinsi" = "step1",
+                    "Step 2: Konversi Numerik & Imputasi NA" = "step2",
+                    "Step 3: Winsorizing Outlier IQR (X1–X10)" = "step3",
+                    "Step 4: Kategorisasi Y (≥90% vs <90%) & Encoding" = "step4",
+                    "Step 5: Standarisasi Z-Score (X1–X10)" = "step5"
+                  ),
+                  selected = "step5"
+                )
+              ),
+              column(
+                width = 6,
+                div(
+                  style = "padding-top: 25px; display: flex; flex-wrap: wrap; gap: 8px;",
+                  downloadButton("dl_step1", "Unduh Step 1", class = "btn-sm btn-info"),
+                  downloadButton("dl_step2", "Unduh Step 2", class = "btn-sm btn-info"),
+                  downloadButton("dl_step3", "Unduh Step 3", class = "btn-sm btn-primary"),
+                  downloadButton("dl_step4", "Unduh Step 4", class = "btn-sm btn-success"),
+                  downloadButton("dl_step5", "Unduh Step 5 (Z-Score)", class = "btn-sm btn-warning")
+                )
+              )
+            ),
+            br(),
+            DTOutput("tabel_step_preview")
+          )
+        )
+      ),
+      
+      # ========================================================================
+      # 2. KORELASI
+      # ========================================================================
+      tabItem(
+        tabName = "korelasi",
+        fluidRow(
+          box(
+            title = "Peringkat Korelasi Variabel X terhadap Keberhasilan TBC (Y)",
+            width = 6,
+            status = "primary",
+            plotlyOutput("plot_cor_bar", height = "420px")
+          ),
+          box(
+            title = "Hubungan Interaktif Variabel X dengan Y",
+            width = 6,
+            status = "info",
+            fluidRow(
+              column(
+                width = 7,
+                selectInput(
+                  "pilih_x_scatter",
+                  "Pilih Variabel Prediktor (X):",
+                  choices = setNames(names(label_prediktor), label_prediktor),
+                  selected = "X1"
+                )
+              ),
+              column(
+                width = 5,
+                div(
+                  style = "padding-top:28px; color:#7dd3fc; font-size:13.5px; font-weight:600;",
+                  textOutput("info_korelasi_terpilih")
+                )
+              )
+            ),
+            plotlyOutput("plot_scatter_xy", height = "345px")
+          )
+        ),
+        fluidRow(
+          box(
+            title = "Heatmap Matriks Korelasi Antar Variabel (Y & X1 – X10)",
+            width = 7,
+            status = "purple",
+            plotlyOutput("plot_heatmap_cor", height = "450px")
+          ),
+          box(
+            title = "Tabel Korelasi & VIF Variabel",
+            width = 5,
+            status = "teal",
+            DTOutput("tabel_cor_vif")
+          )
+        )
+      ),
+      
+      # ========================================================================
+      # 3. KLASIFIKASI
+      # ========================================================================
+      tabItem(
+        tabName = "klasifikasi",
+        fluidRow(
+          box(
+            title = "Pengaturan Model SVM (Multi-Kernel), KNN (K Genap & Ganjil), & Penanganan Unbalanced Data",
+            width = 12,
+            status = "purple",
+            fluidRow(
+              column(
+                width = 3,
+                selectInput(
+                  inputId = "kernel_svm_pilih",
+                  label = "Pilih Kernel SVM:",
+                  choices = c(
+                    "RBF" = "radial",
+                    "Linear" = "linear",
+                    "Polynomial" = "polynomial",
+                    "Sigmoid" = "sigmoid"
+                  ),
+                  selected = "radial"
+                )
+              ),
+              column(
+                width = 3,
+                selectInput(
+                  inputId = "k_knn_pilih",
+                  label = "Pilih Nilai K (Genap / Ganjil):",
+                  choices = 1:10,
+                  selected = 4
+                )
+              ),
+              column(
+                width = 3,
+                radioButtons(
+                  inputId = "mode_balancing",
+                  label = "Data Latih Klasifikasi:",
+                  choices = c(
+                    "Balanced (Ditangani)" = "balanced",
+                    "Unbalanced (Tanpa Penanganan)" = "unbalanced"
+                  ),
+                  selected = "balanced"
+                )
+              ),
+              column(
+                width = 3,
+                div(
+                  style = "padding-top: 16px; color: #7dd3fc; font-weight: 600; font-size: 13.5px; line-height: 1.5;",
+                  textOutput("info_konfigurasi_model")
+                )
+              )
+            )
+          )
+        ),
+        
+        fluidRow(
+          box(
+            title = "Distribusi Kelas Sebelum & Sesudah Penanganan Unbalanced Data",
+            width = 12,
+            status = "info",
+            DTOutput("tabel_distribusi_kelas")
+          )
+        ),
+        
+        fluidRow(
+          column(
+            width = 6,
+            div(
+              class = "kpi-card kpi-blue",
+              div(class = "kpi-title", textOutput("judul_kpi_svm", inline = TRUE)),
+              div(class = "kpi-value", textOutput("nilai_acc_svm", inline = TRUE)),
+              div(class = "kpi-sub", textOutput("sub_kappa_svm", inline = TRUE))
+            )
+          ),
+          column(
+            width = 6,
+            div(
+              class = "kpi-card kpi-teal",
+              div(class = "kpi-title", textOutput("judul_kpi_knn", inline = TRUE)),
+              div(class = "kpi-value", textOutput("nilai_acc_knn", inline = TRUE)),
+              div(class = "kpi-sub", textOutput("sub_kappa_knn", inline = TRUE))
+            )
+          )
+        ),
+        
+        fluidRow(
+          box(title = "Confusion Matrix — SVM", width = 6, status = "primary", plotlyOutput("plot_cm_svm", height = "380px")),
+          box(title = "Confusion Matrix — KNN", width = 6, status = "teal", plotlyOutput("plot_cm_knn", height = "380px"))
+        ),
+        
+        fluidRow(
+          box(
+            title = "Perbandingan Hasil Unbalanced vs Balanced (Semua Kernel SVM)",
+            width = 6,
+            status = "purple",
+            DTOutput("tabel_svm_unbal_vs_bal")
+          ),
+          box(
+            title = "Perbandingan KNN Unbalanced vs Balanced (K = 1 s.d. 10)",
+            width = 6,
+            status = "info",
+            DTOutput("tabel_knn_unbal_vs_bal")
+          )
+        ),
+        
+        fluidRow(
+          box(title = "Metrik Evaluasi per Kelas (Precision, Recall, F1-Score)", width = 12, status = "primary", DTOutput("tabel_perbandingan_model"))
+        )
+      ),
+      
+      # ========================================================================
+      # 4. SIMULASI (INPUT DATA BARU MANUAL & UPLOAD CSV)
+      # ========================================================================
+      tabItem(
+        tabName = "simulasi",
+        fluidRow(
+          box(
+            title = "Input Data Baru Manual (X1 – X10)",
+            width = 7,
+            status = "primary",
+            fluidRow(
+              column(
+                width = 6,
+                actionButton("btn_kosongkan_sim", "Kosongkan Input (0)", class = "btn-warning btn-block")
+              ),
+              column(
+                width = 6,
+                actionButton("btn_muat_wilayah", "Isi dari Sampel Wilayah", class = "btn-info btn-block")
+              )
+            ),
+            br(),
+            selectInput(
+              inputId = "pilih_wilayah_sampel",
+              label = "Pilih Sampel Wilayah (Opsional):",
+              choices = setNames(seq_len(nrow(data_clean)), paste0(data_clean$Kab_Kota, " (", data_clean$Provinsi, ")")),
+              selected = 1
+            ),
+            hr(),
+            fluidRow(
+              column(6, numericInput("in_x1", "X1: Angka Penemuan TBC (%)", value = 0)),
+              column(6, numericInput("in_x2", "X2: Jumlah Tenaga Kesehatan", value = 0)),
+              column(6, numericInput("in_x3", "X3: Jumlah Rumah Sakit", value = 0)),
+              column(6, numericInput("in_x4", "X4: Jumlah Puskesmas", value = 0)),
+              column(6, numericInput("in_x5", "X5: Kepemilikan BPJS (%)", value = 0)),
+              column(6, numericInput("in_x6", "X6: Penduduk Miskin (%)", value = 0)),
+              column(6, numericInput("in_x7", "X7: Kepadatan Penduduk (/km²)", value = 0)),
+              column(6, numericInput("in_x8", "X8: Sanitasi Layak (%)", value = 0)),
+              column(6, numericInput("in_x9", "X9: Akses Air Minum Layak (%)", value = 0)),
+              column(6, numericInput("in_x10", "X10: Hunian Layak (%)", value = 0))
+            )
+          ),
+          box(
+            title = "Hasil Prediksi Data Baru",
+            width = 5,
+            status = "teal",
+            div(class = "edu-tile", strong("Model Aktif: "), textOutput("info_model_simulasi", inline = TRUE)),
+            div(class = "kpi-card kpi-blue", div(class = "kpi-title", textOutput("judul_pred_svm", inline = TRUE)), div(class = "kpi-value", textOutput("hasil_pred_svm"))),
+            div(class = "kpi-card kpi-teal", div(class = "kpi-title", textOutput("judul_pred_knn", inline = TRUE)), div(class = "kpi-value", textOutput("hasil_pred_knn"))),
+            div(class = "edu-tile", strong("Nilai Z-Score Data Baru: "), DTOutput("tabel_zscore_simulasi"))
+          )
+        ),
+        fluidRow(
+          box(
+            title = "Prediksi Batch dari File CSV Data Baru (X1 – X10)",
+            width = 12,
+            status = "info",
+            fileInput(
+              inputId = "file_simulasi_csv",
+              label = "Unggah File CSV Data Baru (Kolom X1–X10, opsional Kab_Kota/Provinsi):",
+              accept = c(".csv", "text/csv", "text/comma-separated-values,text/plain")
+            ),
+            downloadButton("dl_hasil_batch", "Unduh Hasil Prediksi CSV", class = "btn-success"),
+            br(), br(),
+            DTOutput("tabel_prediksi_batch")
+          )
+        )
+      ),
+      
+      # ========================================================================
+      # 5. INFORMASI
+      # ========================================================================
+      tabItem(
+        tabName = "informasi",
+        fluidRow(
+          box(
+            title = "Panduan Metodologi & Interpretasi Dashboard TBC",
+            width = 12,
+            status = "primary",
+            div(
+              class = "edu-tile",
+              strong("1. Pra-pemrosesan Data (Step 1 – Step 5): "),
+              "Menghapus baris duplikat, melakukan forward fill pada nama provinsi, mengonversi tanda koma desimal ke titik, mengimputasi nilai hilang dengan median, melakukan winsorizing outlier berdasarkan batas 1.5 × IQR pada X1–X10, mengkategorikan Y (≥ 90% = Berhasil, < 90% = Kurang berhasil), lalu menstandarisasi X1–X10 menggunakan Z-Score."
+            ),
+            div(
+              class = "edu-tile",
+              strong("2. Diagnostik Multikolinearitas (VIF): "),
+              "Nilai Variance Inflation Factor (VIF) di bawah 10 menunjukkan tidak ada masalah multikolinearitas serius antar prediktor linier. Nilai mendekati atau di atas 10 menandakan korelasi tinggi antar variabel independen."
+            ),
+            div(
+              class = "edu-tile",
+              strong("3. Penanganan Unbalanced Data & Multi-Kernel SVM / KNN: "),
+              "Ketidakseimbangan kelas pada data latih ditangani menggunakan metode upsampling (upSample) sehingga proporsi kelas seimbang. Model SVM diuji pada kernel RBF, Linear, Polynomial, dan Sigmoid, sedangkan KNN diuji untuk nilai K ganjil maupun genap pada fitur terstandarisasi."
+            )
+          )
+        )
+      )
+    )
+  ),
+  footer = dashboardFooter(
+    left = "Dashboard Klasifikasi Keberhasilan Pengobatan TBC — Kalimantan",
+    right = "R Shiny + bs4Dash"
+  )
+)
+
+# ==============================================================================
+# 6. SERVER
+# ==============================================================================
+server <- function(input, output, session) {
+  df_filtered <- reactive({
+    if (is.null(input$filter_prov) || input$filter_prov == "Semua Provinsi (Kalimantan)") {
+      data_clean
+    } else {
+      data_clean %>% filter(Provinsi == input$filter_prov)
+    }
+  })
+  
+  output$ticker_model_aktif <- renderText({
+    mode_txt <- if (identical(input$mode_balancing, "balanced")) "Balanced" else "Unbalanced"
+    ker_txt  <- if (is.null(input$kernel_svm_pilih)) "radial" else toupper(input$kernel_svm_pilih)
+    k_txt    <- if (is.null(input$k_knn_pilih)) "4" else input$k_knn_pilih
+    paste0("SVM: ", ker_txt, " | KNN: K=", k_txt, " (", mode_txt, ")")
+  })
+  
+  output$kpi_total <- renderText({
+    nrow(df_filtered())
+  })
+  
+  output$kpi_mean_y <- renderText({
+    paste0(round(mean(df_filtered()$Y, na.rm = TRUE), 2), "%")
+  })
+  
+  output$kpi_berhasil <- renderText({
+    sum(df_filtered()$Kategori_Y == "Berhasil", na.rm = TRUE)
+  })
+  
+  output$kpi_kurang <- renderText({
+    sum(df_filtered()$Kategori_Y == "Kurang berhasil", na.rm = TRUE)
+  })
+  
+  make_spark <- function(vec, color_line = "#ffffff") {
+    renderPlotly({
+      n <- length(vec)
+      if (n == 0) return(plotly_empty())
+      plot_ly(
+        x = seq_len(n),
+        y = vec,
+        type = "scatter",
+        mode = "lines",
+        line = list(color = color_line, width = 2),
+        hoverinfo = "none"
+      ) %>%
+        layout(
+          paper_bgcolor = "rgba(0,0,0,0)",
+          plot_bgcolor = "rgba(0,0,0,0)",
+          margin = list(l = 0, r = 0, t = 2, b = 2),
+          xaxis = list(visible = FALSE),
+          yaxis = list(visible = FALSE),
+          showlegend = FALSE
+        ) %>%
+        config(displayModeBar = FALSE)
+    })
+  }
+  
+  output$spark1 <- make_spark(df_filtered()$Y, "#e0f2fe")
+  output$spark2 <- make_spark(df_filtered()$X1, "#d1fae5")
+  output$spark3 <- make_spark(df_filtered()$Y_Encoded, "#f3e8ff")
+  output$spark4 <- make_spark(1 - df_filtered()$Y_Encoded, "#fef3c7")
+  
+  output$plot_donut_y <- renderPlotly({
+    d <- df_filtered() %>%
+      count(Kategori_Y, name = "Jumlah")
+    plot_ly(
+      d,
+      labels = ~Kategori_Y,
+      values = ~Jumlah,
+      type = "pie",
+      hole = 0.55,
+      marker = list(colors = c("#10b981", "#f59e0b")),
+      textinfo = "label+percent+value"
+    ) %>%
+      layout(
+        paper_bgcolor = "rgba(0,0,0,0)",
+        plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#e2e8f0"),
+        legend = list(orientation = "h", y = -0.1)
+      )
+  })
+  
+  output$plot_bar_prov <- renderPlotly({
+    d <- data_clean %>%
+      group_by(Provinsi) %>%
+      summarise(Rata_Y = round(mean(Y, na.rm = TRUE), 2), .groups = "drop") %>%
+      arrange(Rata_Y)
+    plot_ly(
+      d,
+      x = ~Rata_Y,
+      y = ~Provinsi,
+      type = "bar",
+      orientation = "h",
+      marker = list(color = "#38bdf8")
+    ) %>%
+      layout(
+        paper_bgcolor = "rgba(0,0,0,0)",
+        plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#e2e8f0"),
+        xaxis = list(title = "Rata-Rata Keberhasilan Y (%)", gridcolor = "rgba(148,163,184,0.15)"),
+        yaxis = list(title = "", gridcolor = "rgba(148,163,184,0.15)")
+      )
+  })
+  
+  output$tabel_vif_diagnostik <- renderDT({
+    datatable(df_vif, rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE))
+  })
+  
+  output$tabel_stat_des <- renderDT({
+    d <- df_filtered()
+    cols_num <- c("Y", paste0("X", 1:10))
+    stat_df <- lapply(cols_num, function(col) {
+      v <- d[[col]]
+      data.frame(
+        Kode = col,
+        Variabel = unname(label_variabel[col]),
+        N = sum(!is.na(v)),
+        Mean = round(mean(v, na.rm = TRUE), 2),
+        SD = round(sd(v, na.rm = TRUE), 2),
+        Median = round(median(v, na.rm = TRUE), 2),
+        Min = round(min(v, na.rm = TRUE), 2),
+        Max = round(max(v, na.rm = TRUE), 2),
+        stringsAsFactors = FALSE
+      )
+    }) %>% bind_rows()
+    datatable(stat_df, rownames = FALSE, options = list(pageLength = 11, scrollX = TRUE))
+  })
+  
+  output$tabel_na_summary <- renderDT({
+    na_df <- left_join(na_awal_per_var, na_akhir_per_var, by = "Variabel")
+    datatable(na_df, rownames = FALSE, options = list(pageLength = 13, dom = "t", scrollX = TRUE))
+  })
+  
+  output$tabel_outlier_iqr <- renderDT({
+    datatable(outlier_summary, rownames = FALSE, options = list(pageLength = 11, scrollX = TRUE))
+  })
+  
+  data_step_selected <- reactive({
+    switch(
+      input$pilih_step_data,
+      "step1" = step1_dedup_fill,
+      "step2" = step2_clean_impute,
+      "step3" = step3_winsor,
+      "step4" = step4_encoded,
+      "step5" = step5_scaled,
+      step5_scaled
+    )
+  })
+  
+  output$tabel_step_preview <- renderDT({
+    datatable(
+      data_step_selected(),
+      rownames = FALSE,
+      options = list(pageLength = 10, scrollX = TRUE)
+    ) %>%
+      formatRound(columns = intersect(names(data_step_selected()), c("Y", paste0("X", 1:10))), digits = 3)
+  })
+  
+  make_dl <- function(df_obj, filename_str) {
+    downloadHandler(
+      filename = function() filename_str,
+      content = function(file) write.csv(df_obj, file, row.names = FALSE)
+    )
+  }
+  
+  output$dl_step1 <- make_dl(step1_dedup_fill, "step1_dedup_forward_fill.csv")
+  output$dl_step2 <- make_dl(step2_clean_impute, "step2_numerik_imputasi.csv")
+  output$dl_step3 <- make_dl(step3_winsor, "step3_winsorizing_iqr.csv")
+  output$dl_step4 <- make_dl(step4_encoded, "step4_kategorisasi_y.csv")
+  output$dl_step5 <- make_dl(step5_scaled, "step5_standarisasi_zscore.csv")
+  
+  output$plot_cor_bar <- renderPlotly({
+    d <- df_cor %>% arrange(Korelasi_r)
+    plot_ly(
+      d,
+      x = ~Korelasi_r,
+      y = ~Variabel,
+      type = "bar",
+      orientation = "h",
+      marker = list(color = ifelse(d$Korelasi_r >= 0, "#10b981", "#f43f5e"))
+    ) %>%
+      layout(
+        paper_bgcolor = "rgba(0,0,0,0)",
+        plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#e2e8f0"),
+        xaxis = list(title = "Koefisien Korelasi Pearson (r) dengan Y", gridcolor = "rgba(148,163,184,0.15)"),
+        yaxis = list(title = "", gridcolor = "rgba(148,163,184,0.15)")
+      )
+  })
+  
+  output$info_korelasi_terpilih <- renderText({
+    req(input$pilih_x_scatter)
+    row_c <- df_cor %>% filter(Kode == input$pilih_x_scatter)
+    paste0("r = ", row_c$Korelasi_r, " | p-value = ", row_c$P_Value)
+  })
+  
+  output$plot_scatter_xy <- renderPlotly({
+    req(input$pilih_x_scatter)
+    d <- df_filtered()
+    x_col <- input$pilih_x_scatter
+    plot_ly(
+      d,
+      x = ~.data[[x_col]],
+      y = ~Y,
+      color = ~Kategori_Y,
+      colors = c("#10b981", "#f59e0b"),
+      text = ~paste0(Kab_Kota, " (", Provinsi, ")"),
+      type = "scatter",
+      mode = "markers",
+      marker = list(size = 9, opacity = 0.85)
+    ) %>%
+      layout(
+        paper_bgcolor = "rgba(0,0,0,0)",
+        plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#e2e8f0"),
+        xaxis = list(title = unname(label_prediktor[x_col]), gridcolor = "rgba(148,163,184,0.15)"),
+        yaxis = list(title = unname(label_variabel["Y"]), gridcolor = "rgba(148,163,184,0.15)")
+      )
+  })
+  
+  output$plot_heatmap_cor <- renderPlotly({
+    vars_all <- c("Y", paste0("X", 1:10))
+    mat_cor <- round(cor(data_clean[, vars_all], use = "complete.obs"), 2)
+    
+    df_hm <- expand.grid(
+      Var_X = vars_all,
+      Var_Y = vars_all,
+      stringsAsFactors = FALSE
+    )
+    df_hm$Nilai <- as.vector(mat_cor)
+    df_hm$Teks <- sprintf("%.2f", df_hm$Nilai)
+    
+    plot_ly(
+      data = df_hm,
+      x = ~Var_X,
+      y = ~Var_Y,
+      z = ~Nilai,
+      type = "heatmap",
+      colorscale = "RdBu",
+      zmin = -1,
+      zmax = 1
+    ) %>%
+      add_annotations(
+        x = ~Var_X,
+        y = ~Var_Y,
+        text = ~Teks,
+        showarrow = FALSE,
+        font = list(color = "#0f172a", size = 11)
+      ) %>%
+      layout(
+        paper_bgcolor = "rgba(0,0,0,0)",
+        plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#e2e8f0"),
+        xaxis = list(title = "", type = "category"),
+        yaxis = list(title = "", type = "category", autorange = "reversed")
+      )
+  })
+  
+  output$tabel_cor_vif <- renderDT({
+    gab <- left_join(
+      df_cor %>% select(Kode, Variabel, Korelasi_r, P_Value),
+      df_vif %>% select(Kode, VIF, Status),
+      by = "Kode"
+    )
+    datatable(gab, rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE))
+  })
+  
+  output$tabel_distribusi_kelas <- renderDT({
+    datatable(dist_kelas_df, rownames = FALSE, options = list(dom = "t", scrollX = TRUE))
+  })
+  
+  pred_svm_aktif <- reactive({
+    k_sel <- input$kernel_svm_pilih
+    mod <- if (identical(input$mode_balancing, "balanced")) {
+      models_svm_bal[[k_sel]]
+    } else {
+      models_svm_unbal[[k_sel]]
+    }
+    factor(predict(mod, newdata = test_df), levels = lvls_y)
+  })
+  
+  pred_knn_aktif <- reactive({
+    k_val <- as.integer(input$k_knn_pilih)
+    df_tr <- if (identical(input$mode_balancing, "balanced")) train_balanced else train_unbalanced
+    set.seed(123)
+    p <- knn(
+      train = df_tr[, paste0("X", 1:10)],
+      test  = test_df[, paste0("X", 1:10)],
+      cl    = factor(df_tr$Kategori_Y, levels = lvls_y),
+      k     = k_val
+    )
+    factor(p, levels = lvls_y)
+  })
+  
+  eval_svm_aktif <- reactive({
+    eval_metrics_full(pred_svm_aktif(), test_df$Kategori_Y)
+  })
+  
+  eval_knn_aktif <- reactive({
+    eval_metrics_full(pred_knn_aktif(), test_df$Kategori_Y)
+  })
+  
+  output$info_konfigurasi_model <- renderText({
+    mode_lbl <- if (identical(input$mode_balancing, "balanced")) "Balanced (Upsampling)" else "Unbalanced"
+    paste0(
+      "Split: 75% Train / 25% Test (", nrow(test_df), " data uji)\n",
+      "Mode: ", mode_lbl
+    )
+  })
+  
+  output$judul_kpi_svm <- renderText({
+    paste0("Akurasi SVM (", toupper(input$kernel_svm_pilih), ")")
+  })
+  
+  output$nilai_acc_svm <- renderText({
+    paste0(round(eval_svm_aktif()$accuracy * 100, 2), "%")
+  })
+  
+  output$sub_kappa_svm <- renderText({
+    paste0(
+      "Kappa: ", round(as.numeric(eval_svm_aktif()$cm$overall["Kappa"]), 3),
+      " | F1-Macro: ", round(eval_svm_aktif()$f1_macro, 3)
+    )
+  })
+  
+  output$judul_kpi_knn <- renderText({
+    paste0("Akurasi KNN (K = ", input$k_knn_pilih, ")")
+  })
+  
+  output$nilai_acc_knn <- renderText({
+    paste0(round(eval_knn_aktif()$accuracy * 100, 2), "%")
+  })
+  
+  output$sub_kappa_knn <- renderText({
+    paste0(
+      "Kappa: ", round(as.numeric(eval_knn_aktif()$cm$overall["Kappa"]), 3),
+      " | F1-Macro: ", round(eval_knn_aktif()$f1_macro, 3)
+    )
+  })
+  
+  build_cm_plotly <- function(cm_obj, title_txt) {
+    tbl <- as.data.frame(cm_obj$table)
+    colnames(tbl) <- c("Prediksi", "Aktual", "Freq")
+    tbl$Prediksi <- as.character(tbl$Prediksi)
+    tbl$Aktual <- as.character(tbl$Aktual)
+    tbl$Freq <- as.numeric(tbl$Freq)
+    tbl$Label <- as.character(tbl$Freq)
+    
+    plot_ly(
+      data = tbl,
+      x = ~Aktual,
+      y = ~Prediksi,
+      z = ~Freq,
+      type = "heatmap",
+      colorscale = "Blues",
+      showscale = TRUE
+    ) %>%
+      add_annotations(
+        x = ~Aktual,
+        y = ~Prediksi,
+        text = ~Label,
+        showarrow = FALSE,
+        font = list(color = "#ffffff", size = 15, family = "Plus Jakarta Sans")
+      ) %>%
+      layout(
+        title = title_txt,
+        paper_bgcolor = "rgba(0,0,0,0)",
+        plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#e2e8f0"),
+        xaxis = list(title = "Aktual", type = "category"),
+        yaxis = list(title = "Prediksi", type = "category")
+      )
+  }
+  
+  output$plot_cm_svm <- renderPlotly({
+    build_cm_plotly(eval_svm_aktif()$cm, "Confusion Matrix SVM")
+  })
+  
+  output$plot_cm_knn <- renderPlotly({
+    build_cm_plotly(eval_knn_aktif()$cm, "Confusion Matrix KNN")
+  })
+  
+  output$tabel_svm_unbal_vs_bal <- renderDT({
+    datatable(
+      svm_comparison_df,
+      rownames = FALSE,
+      options = list(dom = "t", scrollX = TRUE, pageLength = 5)
+    )
+  })
+  
+  output$tabel_knn_unbal_vs_bal <- renderDT({
+    res_k <- lapply(1:10, function(k_i) {
+      p_u <- knn(
+        train_unbalanced[, paste0("X", 1:10)],
+        test_df[, paste0("X", 1:10)],
+        factor(train_unbalanced$Kategori_Y, levels = lvls_y),
+        k = k_i
+      )
+      p_b <- knn(
+        train_balanced[, paste0("X", 1:10)],
+        test_df[, paste0("X", 1:10)],
+        factor(train_balanced$Kategori_Y, levels = lvls_y),
+        k = k_i
+      )
+      m_u <- eval_metrics_full(p_u, test_df$Kategori_Y)
+      m_b <- eval_metrics_full(p_b, test_df$Kategori_Y)
+      data.frame(
+        K = k_i,
+        Tipe = ifelse(k_i %% 2 == 0, "Genap", "Ganjil"),
+        Acc_Unbal = round(m_u$accuracy * 100, 2),
+        Acc_Bal = round(m_b$accuracy * 100, 2),
+        F1_Unbal = round(m_u$f1_macro, 3),
+        F1_Bal = round(m_b$f1_macro, 3),
+        stringsAsFactors = FALSE
+      )
+    }) %>% bind_rows()
+    
+    datatable(
+      res_k,
+      rownames = FALSE,
+      options = list(pageLength = 10, scrollX = TRUE)
+    )
+  })
+  
+  output$tabel_perbandingan_model <- renderDT({
+    df_svm_cls <- eval_svm_aktif()$per_class %>%
+      mutate(
+        Model = paste0("SVM (", toupper(input$kernel_svm_pilih), ")"),
+        Precision = round(Precision, 3),
+        Recall = round(Recall, 3),
+        F1_Score = round(F1, 3)
+      ) %>%
+      select(Model, Kelas, Precision, Recall, F1_Score)
+    
+    df_knn_cls <- eval_knn_aktif()$per_class %>%
+      mutate(
+        Model = paste0("KNN (K=", input$k_knn_pilih, ")"),
+        Precision = round(Precision, 3),
+        Recall = round(Recall, 3),
+        F1_Score = round(F1, 3)
+      ) %>%
+      select(Model, Kelas, Precision, Recall, F1_Score)
+    
+    df_metrik <- bind_rows(df_svm_cls, df_knn_cls)
+    datatable(df_metrik, rownames = FALSE, options = list(pageLength = 6, scrollX = TRUE))
+  })
+  
+  observeEvent(input$btn_kosongkan_sim, {
+    for (i in 1:10) {
+      updateNumericInput(session, paste0("in_x", i), value = 0)
+    }
+  })
+  
+  observeEvent(input$btn_muat_wilayah, {
+    idx <- as.integer(input$pilih_wilayah_sampel)
+    if (!is.na(idx) && idx >= 1 && idx <= nrow(data_clean)) {
+      row_s <- data_clean[idx, ]
+      for (i in 1:10) {
+        updateNumericInput(session, paste0("in_x", i), value = round(as.numeric(row_s[[paste0("X", i)]]), 2))
+      }
+    }
+  })
+  
+  input_baru_raw <- reactive({
+    data.frame(
+      X1 = ifelse(is.null(input$in_x1) || is.na(input$in_x1), 0, input$in_x1),
+      X2 = ifelse(is.null(input$in_x2) || is.na(input$in_x2), 0, input$in_x2),
+      X3 = ifelse(is.null(input$in_x3) || is.na(input$in_x3), 0, input$in_x3),
+      X4 = ifelse(is.null(input$in_x4) || is.na(input$in_x4), 0, input$in_x4),
+      X5 = ifelse(is.null(input$in_x5) || is.na(input$in_x5), 0, input$in_x5),
+      X6 = ifelse(is.null(input$in_x6) || is.na(input$in_x6), 0, input$in_x6),
+      X7 = ifelse(is.null(input$in_x7) || is.na(input$in_x7), 0, input$in_x7),
+      X8 = ifelse(is.null(input$in_x8) || is.na(input$in_x8), 0, input$in_x8),
+      X9 = ifelse(is.null(input$in_x9) || is.na(input$in_x9), 0, input$in_x9),
+      X10 = ifelse(is.null(input$in_x10) || is.na(input$in_x10), 0, input$in_x10)
+    )
+  })
+  
+  input_baru_scaled <- reactive({
+    predict(preproc_params, input_baru_raw())
+  })
+  
+  output$info_model_simulasi <- renderText({
+    mode_lbl <- if (identical(input$mode_balancing, "balanced")) "Balanced" else "Unbalanced"
+    paste0("SVM (", toupper(input$kernel_svm_pilih), ") & KNN (K=", input$k_knn_pilih, ") — ", mode_lbl)
+  })
+  
+  output$judul_pred_svm <- renderText({
+    paste0("Prediksi SVM (", toupper(input$kernel_svm_pilih), ")")
+  })
+  
+  output$judul_pred_knn <- renderText({
+    paste0("Prediksi KNN (K = ", input$k_knn_pilih, ")")
+  })
+  
+  output$hasil_pred_svm <- renderText({
+    k_sel <- input$kernel_svm_pilih
+    mod <- if (identical(input$mode_balancing, "balanced")) models_svm_bal[[k_sel]] else models_svm_unbal[[k_sel]]
+    as.character(predict(mod, newdata = input_baru_scaled()))
+  })
+  
+  output$hasil_pred_knn <- renderText({
+    df_tr <- if (identical(input$mode_balancing, "balanced")) train_balanced else train_unbalanced
+    set.seed(123)
+    as.character(knn(
+      train = df_tr[, paste0("X", 1:10)],
+      test  = input_baru_scaled()[, paste0("X", 1:10)],
+      cl    = factor(df_tr$Kategori_Y, levels = lvls_y),
+      k     = as.integer(input$k_knn_pilih)
+    ))
+  })
+  
+  output$tabel_zscore_simulasi <- renderDT({
+    z_df <- data.frame(
+      Variabel = paste0("X", 1:10),
+      Z_Score = round(as.numeric(input_baru_scaled()[1, paste0("X", 1:10)]), 3),
+      stringsAsFactors = FALSE
+    )
+    datatable(z_df, rownames = FALSE, options = list(pageLength = 10, dom = "t", scrollX = TRUE))
+  })
+  
+  hasil_batch_df <- reactive({
+    req(input$file_simulasi_csv)
+    df_up <- read.csv(input$file_simulasi_csv$datapath, stringsAsFactors = FALSE, check.names = FALSE)
+    req_cols <- paste0("X", 1:10)
+    validate(need(all(req_cols %in% colnames(df_up)), "File CSV harus memiliki kolom X1 sampai X10."))
+    
+    df_num <- df_up %>%
+      mutate(across(all_of(req_cols), ~ as.numeric(str_replace_all(as.character(.), ",", "."))))
+    df_sc <- predict(preproc_params, df_num[, req_cols])
+    
+    k_sel <- input$kernel_svm_pilih
+    mod_svm <- if (identical(input$mode_balancing, "balanced")) models_svm_bal[[k_sel]] else models_svm_unbal[[k_sel]]
+    df_tr <- if (identical(input$mode_balancing, "balanced")) train_balanced else train_unbalanced
+    
+    set.seed(123)
+    p_knn <- knn(
+      train = df_tr[, req_cols],
+      test  = df_sc[, req_cols],
+      cl    = factor(df_tr$Kategori_Y, levels = lvls_y),
+      k     = as.integer(input$k_knn_pilih)
+    )
+    
+    df_up %>%
+      mutate(
+        Prediksi_SVM = as.character(predict(mod_svm, newdata = df_sc)),
+        Prediksi_KNN = as.character(p_knn)
+      )
+  })
+  
+  output$tabel_prediksi_batch <- renderDT({
+    datatable(hasil_batch_df(), rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE))
+  })
+  
+  output$dl_hasil_batch <- downloadHandler(
+    filename = function() "hasil_prediksi_tbc_batch.csv",
+    content = function(file) {
+      write.csv(hasil_batch_df(), file, row.names = FALSE)
+    }
+  )
+}
+
+# ==============================================================================
+# 7. JALANKAN APLIKASI
+# ==============================================================================
+shinyApp(ui = ui, server = server)
+
+```
